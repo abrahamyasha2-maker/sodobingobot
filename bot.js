@@ -10,11 +10,14 @@ const GAME_URL = 'https://abrahamyasha2-maker.github.io/';
 const ADMIN_TELEGRAM_URL = 'https://t.me/sodobingosupport';
 const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID ? Number(process.env.ADMIN_CHAT_ID) : null;
 
-// የክፍያ አካውንቶች
-const PAYMENT_ACCOUNTS = {
-  telebirr: '0969873938',
-  cbe: '1000791825796'
+// የክፍያ እና የወጭ አካውንቶች
+const ACCOUNTS = {
+  telebirr: { number: '0969873938', holder: 'Abraham' },
+  cbe: { number: '0969873938', holder: 'Abraham' }
 };
+
+// አነስተኛ የማውጣት መጠን
+const MIN_WITHDRAW = 100;
 
 // የመጀመሪያ የመመዝገቢያ ቦነስ (ሊወጣ የማይችል)
 const INITIAL_BONUS = 50;
@@ -23,9 +26,21 @@ const INITIAL_BONUS = 50;
 const usersById = new Map();
 const userIdByPhone = new Map();
 const userStates = new Map();
-const usedReferences = new Set();     // አንድ SMS/Transaction ID ሁለት ጊዜ እንዳይደገም
+const usedReferences = new Set();
 const withdrawRequests = new Map();
 let nextWithdrawId = 1;
+
+// በቴሌግራም ግራ ታች ያለውን "Menu" ቁልፍ ትዕዛዞች ማስመዝገብ
+bot.setMyCommands([
+  { command: 'start', description: 'ቦቱን መጀመር / መመዝገብ' },
+  { command: 'menu', description: 'ዋና ቁልፎችን ማሳየት' },
+  { command: 'play', description: 'ቢንጎ መጫወት' },
+  { command: 'deposit', description: 'ገቢ ማድረግ' },
+  { command: 'withdraw', description: 'ብር ማውጣት' },
+  { command: 'transfer', description: 'ብር ማስተላለፍ' },
+  { command: 'balance', description: 'ቀሪ ሂሳብ ማየት' },
+  { command: 'help', description: 'መመሪያ እና እገዛ' }
+]).catch(() => {});
 
 function normalizePhone(raw) {
   if (!raw) return '';
@@ -39,73 +54,7 @@ function getTotalBalance(user) {
   return (user.withdrawableBalance || 0) + (user.bonusBalance || 0);
 }
 
-// SMS እውነተኛ መሆኑን እና የተጠየቀውን መጠን መያዙን መፈተሽ
-function verifyDepositSms(smsText, expectedAmount) {
-  const clean = smsText.replace(/,/g, '');
-  const lower = clean.toLowerCase();
-
-  // የክፍያ ፍንጮች መኖራቸውን ማረጋገጥ
-  const hasPaymentKeyword =
-    lower.includes('telebirr') ||
-    lower.includes('cbe') ||
-    lower.includes('birr') ||
-    lower.includes('etb') ||
-    lower.includes('transaction') ||
-    lower.includes('transferred') ||
-    lower.includes('received') ||
-    lower.includes('paid') ||
-    lower.includes('0969873938') ||
-    lower.includes('1000791825796') ||
-    lower.includes('ገንዘብ') ||
-    lower.includes('ብር');
-
-  if (!hasPaymentKeyword) {
-    return { valid: false, reason: 'የ Telebirr ወይም CBE Birr የክፍያ SMS አልመሰለም።' };
-  }
-
-  // በ SMS ውስጥ ያሉ ቁጥሮችን አውጥቶ ከ expectedAmount ጋር ማነጻጸር
-  const numMatches = clean.match(/\d+(?:\.\d{1,2})?/g) || [];
-  const amountsFound = numMatches.map(Number).filter((n) => !isNaN(n) && n > 0);
-
-  const matchedAmount = amountsFound.some((n) => Math.abs(n - expectedAmount) < 0.01);
-  if (!matchedAmount) {
-    return {
-      valid: false,
-      reason: `በ SMS ውስጥ የ ${expectedAmount} ብር መጠን አልተገኘም።`
-    };
-  }
-
-  // Transaction / Reference code ካለ ማውጣት
-  const refMatch = clean.match(/\b([A-Z]{2,6}\d{4,15}|\d{8,16})\b/i);
-  const refKey = refMatch ? refMatch[1].toUpperCase() : `SMS_${Buffer.from(clean.slice(0, 80)).toString('base64')}`;
-
-  if (usedReferences.has(refKey)) {
-    return { valid: false, reason: 'ይህ SMS / Transaction ቀድሞ ጥቅም ላይ ውሏል።' };
-  }
-
-  return { valid: true, refKey };
-}
-
-// Transaction ID ቅርጽን መፈተሽ
-function verifyTransactionId(rawTxn) {
-  const txn = rawTxn.trim().toUpperCase().replace(/\s+/g, '');
-  // ለምሳሌ TXN123456, FT26337XXXXX, ወይም ቢያንስ 6 ፊደል/ቁጥር
-  const validFormat = /^[A-Z0-9_-]{6,25}$/.test(txn) && /[A-Z0-9]/.test(txn);
-
-  if (!validFormat) {
-    return {
-      valid: false,
-      reason: 'ትክክለኛ Transaction ID አይደለም (ለምሳሌ፡ TXN987654321 ወይም FT26337XXXXX ያስገቡ)።'
-    };
-  }
-
-  if (usedReferences.has(txn)) {
-    return { valid: false, reason: `Transaction ID (${txn}) ቀድሞ ጥቅም ላይ ውሏል።` };
-  }
-
-  return { valid: true, refKey: txn };
-}
-
+// ዋና የታች ምናሌ (2x4 Grid)
 function getMainMenuKeyboard() {
   return {
     reply_markup: {
@@ -120,6 +69,7 @@ function getMainMenuKeyboard() {
   };
 }
 
+// የክፍያ ዘዴ መምረጫ ቁልፎች (ገቢ ጊዜ)
 function getDepositMethodKeyboard() {
   return {
     reply_markup: {
@@ -133,6 +83,7 @@ function getDepositMethodKeyboard() {
   };
 }
 
+// የወጭ ዘዴ መምረጫ ቁልፎች (ብር ማውጣት ጊዜ)
 function getWithdrawMethodKeyboard() {
   return {
     reply_markup: {
@@ -143,6 +94,70 @@ function getWithdrawMethodKeyboard() {
       resize_keyboard: true
     }
   };
+}
+
+// SMS ማረጋገጫ
+function verifyDepositSms(smsText, expectedAmount) {
+  const clean = smsText.replace(/,/g, '');
+  const lower = clean.toLowerCase();
+
+  const hasPaymentKeyword =
+    lower.includes('telebirr') ||
+    lower.includes('cbe') ||
+    lower.includes('birr') ||
+    lower.includes('etb') ||
+    lower.includes('transaction') ||
+    lower.includes('transferred') ||
+    lower.includes('received') ||
+    lower.includes('paid') ||
+    lower.includes('0969873938') ||
+    lower.includes('ገንዘብ') ||
+    lower.includes('ብር');
+
+  if (!hasPaymentKeyword) {
+    return { valid: false, reason: 'የ Telebirr ወይም CBE Birr የክፍያ SMS አልመሰለም።' };
+  }
+
+  const numMatches = clean.match(/\d+(?:\.\d{1,2})?/g) || [];
+  const amountsFound = numMatches.map(Number).filter((n) => !isNaN(n) && n > 0);
+  const matchedAmount = amountsFound.some((n) => Math.abs(n - expectedAmount) < 0.01);
+
+  if (!matchedAmount) {
+    return {
+      valid: false,
+      reason: `በ SMS ውስጥ የ ${expectedAmount} ብር መጠን አልተገኘም።`
+    };
+  }
+
+  const refMatch = clean.match(/\b([A-Z]{2,6}\d{4,15}|\d{8,16})\b/i);
+  const refKey = refMatch
+    ? refMatch[1].toUpperCase()
+    : `SMS_${Buffer.from(clean.slice(0, 80)).toString('base64')}`;
+
+  if (usedReferences.has(refKey)) {
+    return { valid: false, reason: 'ይህ SMS / Transaction ቀድሞ ጥቅም ላይ ውሏል።' };
+  }
+
+  return { valid: true, refKey };
+}
+
+// Transaction ID ማረጋገጫ
+function verifyTransactionId(rawTxn) {
+  const txn = rawTxn.trim().toUpperCase().replace(/\s+/g, '');
+  const validFormat = /^[A-Z0-9_-]{6,25}$/.test(txn) && /[A-Z0-9]/.test(txn);
+
+  if (!validFormat) {
+    return {
+      valid: false,
+      reason: 'ትክክለኛ Transaction ID አይደለም (ለምሳሌ፡ TXN987654321 ወይም FT26337XXXXX ያስገቡ)።'
+    };
+  }
+
+  if (usedReferences.has(txn)) {
+    return { valid: false, reason: `Transaction ID (${txn}) ቀድሞ ጥቅም ላይ ውሏል።` };
+  }
+
+  return { valid: true, refKey: txn };
 }
 
 // /start
@@ -175,6 +190,12 @@ bot.onText(/\/start/, (msg) => {
   );
 });
 
+// /menu - ቁልፎችን ማሳየት
+bot.onText(/\/menu/, (msg) => {
+  userStates.delete(msg.from.id);
+  bot.sendMessage(msg.chat.id, 'እንደ አማራጭ ይምረጡ፦', getMainMenuKeyboard());
+});
+
 bot.onText(/\/play/, (msg) => handlePlay(msg.chat.id, msg.from.id));
 bot.onText(/\/balance/, (msg) => handleBalance(msg.chat.id, msg.from.id));
 bot.onText(/\/deposit/, (msg) => startDepositFlow(msg.chat.id, msg.from.id));
@@ -184,7 +205,7 @@ bot.onText(/\/transfer/, (msg) => startTransferFlow(msg.chat.id, msg.from.id));
 bot.onText(/\/help/, (msg) => {
   bot.sendMessage(
     msg.chat.id,
-    '📄 የሚገኙ ትዕዛዞች፡-\n/start - መጀመር / መመዝገብ\n/play - ቢንጎ መጫወት\n/balance - ሂሳብ ማየት\n/deposit - ገንዘብ ማስገባት\n/withdraw - ገንዘብ ማውጣት\n/transfer - ገንዘብ ማስተላለፍ\n/help - እገዛ',
+    '📄 የሚገኙ ትዕዛዞች፡-\n/start - መጀመር / መመዝገብ\n/menu - ዋና ቁልፎችን ማሳየት\n/play - ቢንጎ መጫወት\n/deposit - ገቢ ማድረግ\n/withdraw - ብር ማውጣት\n/transfer - ብር ማስተላለፍ\n/balance - ቀሪ ሂሳብ ማየት\n/help - መመሪያ እና እገዛ',
     {
       reply_markup: {
         inline_keyboard: [
@@ -345,7 +366,7 @@ function showPaymentInstructions(chatId, userId, methodKey, methodLabel) {
     return;
   }
 
-  const accountNumber = PAYMENT_ACCOUNTS[methodKey];
+  const acc = ACCOUNTS[methodKey];
   userStates.set(userId, {
     step: 'awaiting_deposit_sms',
     amount,
@@ -355,7 +376,7 @@ function showPaymentInstructions(chatId, userId, methodKey, methodLabel) {
 
   bot.sendMessage(
     chatId,
-    `💳 የመረጡት የክፍያ ዘዴ፡ ${methodLabel}\nየሚገባው መጠን፡ ${amount} ብር\n\nወደዚህ አካውንት ያስተላልፉ፦\n👉 *${accountNumber}*\n\nገንዘብ ካስተላለፉ በኋላ ከ ${methodLabel} የደረሶትን *SMS ሙሉ copy አድርገው* እዚህ ይለጥፉ።\nSMS ካልደረሶ ከታች ያለውን *«✉️ SMS አልደረሰኝም?»* ይጫኑ።`,
+    `${methodLabel} account ${acc.number} ${acc.holder}\n\nየሚገባው መጠን፡ ${amount} ብር\n\nወደ ላይ ባለው አካውንት ያስተላልፉ እና የደረሶትን *SMS ሙሉ copy አድርገው* ከታች ይለጥፉ።\nSMS ካልደረሶ ከታች ያለውን *«✉️ SMS አልደረሰኝም?»* ይጫኑ።`,
     {
       parse_mode: 'Markdown',
       ...getDepositMethodKeyboard()
@@ -369,10 +390,15 @@ function startWithdrawFlow(chatId, userId) {
     bot.sendMessage(chatId, 'እባክዎ መጀመሪያ /start ብለው ይመዝገቡ።');
     return;
   }
+  const available = user.withdrawableBalance || 0;
+  if (available <= 0) {
+    bot.sendMessage(chatId, '❌ በቂ ሂሳብ የለም', getMainMenuKeyboard());
+    return;
+  }
   userStates.set(userId, { step: 'awaiting_withdraw_method' });
   bot.sendMessage(
     chatId,
-    `💸 ብር ማውጣት በየትኛው መንገድ ነው?\n(ሊወጣ የሚችል ሂሳብዎ፡ ${user.withdrawableBalance} ብር | የ ${user.bonusBalance} ብር ቦነስ ማውጣት አይቻልም)`,
+    `💸 ብር ማውጣት በየትኛው መንገድ ነው?\n(አነስተኛ ማውጣት፡ ${MIN_WITHDRAW} ብር | ሊወጣ የሚችል ሂሳብዎ፡ ${available} ብር | ቦነስ ማውጣት አይቻልም)`,
     getWithdrawMethodKeyboard()
   );
 }
@@ -398,7 +424,7 @@ bot.on('message', (msg) => {
 
   if (text === '⬅️ ወደ ዋናው ምናሌ') {
     userStates.delete(userId);
-    bot.sendMessage(chatId, 'ዋና ምናሌ፦', getMainMenuKeyboard());
+    bot.sendMessage(chatId, 'እንደ አማራጭ ይምረጡ፦', getMainMenuKeyboard());
     return;
   }
 
@@ -413,7 +439,7 @@ bot.on('message', (msg) => {
       userStates.set(userId, { step: 'awaiting_deposit_method', amount });
       bot.sendMessage(
         chatId,
-        `ገቢ የሚያደርጉት መጠን፡ ${amount} ብር\nበቴሌብር (Telebirr) ወይም በ CBE Birr ይምረጡ፦`,
+        `ገቢ የሚያደርጉት መጠን፡ ${amount} ብር\nየክፍያ ዘዴ ይምረጡ፦`,
         getDepositMethodKeyboard()
       );
       return;
@@ -518,12 +544,20 @@ bot.on('message', (msg) => {
     if (state.step === 'awaiting_withdraw_method') {
       if (text === '📱 Telebirr (ወጭ)' || text === '📱 Telebirr') {
         userStates.set(userId, { step: 'awaiting_withdraw_account', method: 'Telebirr' });
-        bot.sendMessage(chatId, '📱 እባክዎ የ *Telebirr account* (ስልክ ቁጥር) ያስገቡ፦', { parse_mode: 'Markdown' });
+        bot.sendMessage(
+          chatId,
+          `📱 ቴሌብር account (${ACCOUNTS.telebirr.number} ${ACCOUNTS.telebirr.holder}) — እባክዎ የ *Telebirr account* (ስልክ ቁጥር) ያስገቡ፦`,
+          { parse_mode: 'Markdown' }
+        );
         return;
       }
       if (text === '🏦 CBE Birr (ወጭ)' || text === '🏦 CBE Birr') {
         userStates.set(userId, { step: 'awaiting_withdraw_account', method: 'CBE Birr' });
-        bot.sendMessage(chatId, '🏦 እባክዎ የ *CBE Birr account* ቁጥር ያስገቡ፦', { parse_mode: 'Markdown' });
+        bot.sendMessage(
+          chatId,
+          `🏦 CBE Birr account (${ACCOUNTS.cbe.number} ${ACCOUNTS.cbe.holder}) — እባክዎ የ *CBE Birr account* ቁጥር ያስገቡ፦`,
+          { parse_mode: 'Markdown' }
+        );
         return;
       }
       bot.sendMessage(chatId, '⚠️ እባክዎ ከታች ያሉትን ቁልፎች ተጭነው Telebirr ወይም CBE Birr ይምረጡ።', getWithdrawMethodKeyboard());
@@ -541,7 +575,7 @@ bot.on('message', (msg) => {
       return;
     }
 
-    // 7. ወጭ ሙሉ ስም -> መጠን
+    // 7. ወጭ ሙሉ ስም -> ስንት ብር እንደሚፈልግ መጠየቅ
     if (state.step === 'awaiting_withdraw_fullname') {
       userStates.set(userId, {
         step: 'awaiting_withdraw_amount',
@@ -551,26 +585,30 @@ bot.on('message', (msg) => {
       });
       bot.sendMessage(
         chatId,
-        `💵 ስንት ብር ነው ማውጣት የሚፈልጉት?\n(ሊወጣ የሚችል ሂሳብዎ፡ ${user.withdrawableBalance} ብር | ቦነስ ብር ማውጣት አይቻልም)`
+        `💵 ስንት ብር ነው ማውጣት የሚፈልጉት?\n(ከ ${MIN_WITHDRAW} ብር በታች ማውጣት አይቻልም | ሊወጣ የሚችል ሂሳብዎ፡ ${user.withdrawableBalance} ብር)`
       );
       return;
     }
 
-    // 8. ወጭ መጠን -> ወደ አድሚን መላክ
+    // 8. ወጭ መጠን -> ሂሳብ ከሌለ "❌ በቂ ሂሳብ የለም"፣ ከ100 በታች ከሆነ "❌ ከ100 ብር ያነስ ማውጣት አይቻልም"
     if (state.step === 'awaiting_withdraw_amount') {
       const amount = Number(text);
       if (isNaN(amount) || amount <= 0) {
-        bot.sendMessage(chatId, '⚠️ እባክዎ ትክክለኛ የብር መጠን (ቁጥር) ያስገቡ፦');
+        bot.sendMessage(chatId, '❌ ትክክለኛ የብር መጠን (ቁጥር) ያስገቡ፦');
         return;
       }
 
       const available = user.withdrawableBalance || 0;
-      if (amount > available) {
+      if (available <= 0 || amount > available) {
         userStates.delete(userId);
+        bot.sendMessage(chatId, '❌ በቂ ሂሳብ የለም', getMainMenuKeyboard());
+        return;
+      }
+
+      if (amount < MIN_WITHDRAW) {
         bot.sendMessage(
           chatId,
-          `⚠️ *በቂ ሂሳብ የሎትም!*\nሊወጣ የሚችል ሂሳብዎ፡ ${available} ብር ነው (የ ${user.bonusBalance} ብር ቦነስ ማውጣት አይቻልም)።`,
-          { parse_mode: 'Markdown', ...getMainMenuKeyboard() }
+          `❌ ከ${MIN_WITHDRAW} ብር ያነስ ማውጣት አይቻልም። ሌላ መጠን ያስገቡ፦`
         );
         return;
       }
@@ -612,7 +650,7 @@ bot.on('message', (msg) => {
         userStates.delete(userId);
         bot.sendMessage(
           chatId,
-          `⚠️ *ተቀባዩ — ይህ ቁጥር አልተመዘገበም!*\n(${text}) በሶዶ ቢንጎ አልተመዘገበም።`,
+          `❌ *ተቀባዩ — ይህ ቁጥር አልተመዘገበም!*\n(${text}) በሶዶ ቢንጎ አልተመዘገበም።`,
           { parse_mode: 'Markdown', ...getMainMenuKeyboard() }
         );
         return;
@@ -620,7 +658,7 @@ bot.on('message', (msg) => {
 
       if (targetUserId === userId) {
         userStates.delete(userId);
-        bot.sendMessage(chatId, '⚠️ ለራስዎ አካውንት ማስተላለፍ አይችሉም።', getMainMenuKeyboard());
+        bot.sendMessage(chatId, '❌ ለራስዎ አካውንት ማስተላለፍ አይችሉም።', getMainMenuKeyboard());
         return;
       }
 
@@ -640,7 +678,7 @@ bot.on('message', (msg) => {
     if (state.step === 'awaiting_transfer_amount') {
       const amount = Number(text);
       if (isNaN(amount) || amount <= 0) {
-        bot.sendMessage(chatId, '⚠️ እባክዎ ትክክለኛ የብር መጠን (ቁጥር) ያስገቡ፦');
+        bot.sendMessage(chatId, '❌ እባክዎ ትክክለኛ የብር መጠን (ቁጥር) ያስገቡ፦');
         return;
       }
 
@@ -648,7 +686,7 @@ bot.on('message', (msg) => {
         userStates.delete(userId);
         bot.sendMessage(
           chatId,
-          `⚠️ በቂ ሂሳብ የሎትም። ሊተላለፍ የሚችል ሂሳብዎ፡ ${user.withdrawableBalance} ብር ነው።`,
+          '❌ በቂ ሂሳብ የለም',
           getMainMenuKeyboard()
         );
         return;
@@ -692,7 +730,7 @@ bot.on('message', (msg) => {
   } else if (text === '📄 Instructions' || text === '📜 Rules') {
     bot.sendMessage(
       chatId,
-      '📄 *የጨዋታ መመሪያ፡-*\n1. በ /start ይመዝገቡ እና 50 ብር ቦነስ ያግኙ (ቦነስ ለጨዋታ ብቻ ነው)።\n2. በ «🎮 Play Bingo» ጨዋታውን ይጀምሩ።\n3. ገቢ ለማድረግ «💰 ገቢ» ይጠቀሙ፤ ብር ለማውጣት «💸 ብር ማውጣት» ይጠቀሙ።',
+      `📄 *የጨዋታ መመሪያ፡-*\n1. በ /start ይመዝገቡ እና ${INITIAL_BONUS} ብር ቦነስ ያግኙ (ቦነስ ለጨዋታ ብቻ ነው)።\n2. በ «🎮 Play Bingo» ጨዋታውን ይጀምሩ።\n3. ገቢ ለማድረግ «💰 ገቢ» ይጠቀሙ፤ ብር ለማውጣት «💸 ብር ማውጣት» ይጠቀሙ (ዝቅተኛ ወጭ ${MIN_WITHDRAW} ብር)።`,
       { parse_mode: 'Markdown' }
     );
   } else if (text === '☎️ Contact Support' || text === '📞 Support') {
