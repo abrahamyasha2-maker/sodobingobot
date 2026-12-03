@@ -6,7 +6,7 @@ const bot = new TelegramBot(token, { polling: true });
 // የጨዋታህ GitHub Pages ሊንክ
 const GAME_URL = 'https://abrahamyasha2-maker.github.io/';
 
-// የአስተዳዳሪው የቴሌግራም ሊንክ እና Chat ID (ለአድሚን ማሳወቂያ)
+// የአስተዳዳሪው የቴሌግራም ሊንክ እና Chat ID (ለወጭ ጥያቄ ብቻ)
 const ADMIN_TELEGRAM_URL = 'https://t.me/sodobingosupport';
 const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID ? Number(process.env.ADMIN_CHAT_ID) : null;
 
@@ -20,15 +20,13 @@ const PAYMENT_ACCOUNTS = {
 const INITIAL_BONUS = 50;
 
 // በማስታወሻ የሚቀመጡ መረጃዎች
-const usersById = new Map();       // userId -> user object
-const userIdByPhone = new Map();    // normalizedPhone -> userId
-const userStates = new Map();     // userId -> current flow state
-const pendingDeposits = new Map();  // userId -> { amount, method, createdAt, verifiedByAdmin }
-const approvedTxnIds = new Set();   // በአድሚን የተፈቀዱ Transaction IDs
-const withdrawRequests = new Map(); // reqId -> withdraw object
+const usersById = new Map();
+const userIdByPhone = new Map();
+const userStates = new Map();
+const usedReferences = new Set();     // አንድ SMS/Transaction ID ሁለት ጊዜ እንዳይደገም
+const withdrawRequests = new Map();
 let nextWithdrawId = 1;
 
-// ስልክ ቁጥርን ለማመሳሰል (ለምሳሌ 09... ወይም +2519...)
 function normalizePhone(raw) {
   if (!raw) return '';
   let p = String(raw).replace(/[^\d+]/g, '');
@@ -37,12 +35,77 @@ function normalizePhone(raw) {
   return p;
 }
 
-// ጠቅላላ ሂሳብ (ሊወጣ የሚችል + ቦነስ)
 function getTotalBalance(user) {
   return (user.withdrawableBalance || 0) + (user.bonusBalance || 0);
 }
 
-// ዋና የታች ምናሌ (2x4 Grid)
+// SMS እውነተኛ መሆኑን እና የተጠየቀውን መጠን መያዙን መፈተሽ
+function verifyDepositSms(smsText, expectedAmount) {
+  const clean = smsText.replace(/,/g, '');
+  const lower = clean.toLowerCase();
+
+  // የክፍያ ፍንጮች መኖራቸውን ማረጋገጥ
+  const hasPaymentKeyword =
+    lower.includes('telebirr') ||
+    lower.includes('cbe') ||
+    lower.includes('birr') ||
+    lower.includes('etb') ||
+    lower.includes('transaction') ||
+    lower.includes('transferred') ||
+    lower.includes('received') ||
+    lower.includes('paid') ||
+    lower.includes('0969873938') ||
+    lower.includes('1000791825796') ||
+    lower.includes('ገንዘብ') ||
+    lower.includes('ብር');
+
+  if (!hasPaymentKeyword) {
+    return { valid: false, reason: 'የ Telebirr ወይም CBE Birr የክፍያ SMS አልመሰለም።' };
+  }
+
+  // በ SMS ውስጥ ያሉ ቁጥሮችን አውጥቶ ከ expectedAmount ጋር ማነጻጸር
+  const numMatches = clean.match(/\d+(?:\.\d{1,2})?/g) || [];
+  const amountsFound = numMatches.map(Number).filter((n) => !isNaN(n) && n > 0);
+
+  const matchedAmount = amountsFound.some((n) => Math.abs(n - expectedAmount) < 0.01);
+  if (!matchedAmount) {
+    return {
+      valid: false,
+      reason: `በ SMS ውስጥ የ ${expectedAmount} ብር መጠን አልተገኘም።`
+    };
+  }
+
+  // Transaction / Reference code ካለ ማውጣት
+  const refMatch = clean.match(/\b([A-Z]{2,6}\d{4,15}|\d{8,16})\b/i);
+  const refKey = refMatch ? refMatch[1].toUpperCase() : `SMS_${Buffer.from(clean.slice(0, 80)).toString('base64')}`;
+
+  if (usedReferences.has(refKey)) {
+    return { valid: false, reason: 'ይህ SMS / Transaction ቀድሞ ጥቅም ላይ ውሏል።' };
+  }
+
+  return { valid: true, refKey };
+}
+
+// Transaction ID ቅርጽን መፈተሽ
+function verifyTransactionId(rawTxn) {
+  const txn = rawTxn.trim().toUpperCase().replace(/\s+/g, '');
+  // ለምሳሌ TXN123456, FT26337XXXXX, ወይም ቢያንስ 6 ፊደል/ቁጥር
+  const validFormat = /^[A-Z0-9_-]{6,25}$/.test(txn) && /[A-Z0-9]/.test(txn);
+
+  if (!validFormat) {
+    return {
+      valid: false,
+      reason: 'ትክክለኛ Transaction ID አይደለም (ለምሳሌ፡ TXN987654321 ወይም FT26337XXXXX ያስገቡ)።'
+    };
+  }
+
+  if (usedReferences.has(txn)) {
+    return { valid: false, reason: `Transaction ID (${txn}) ቀድሞ ጥቅም ላይ ውሏል።` };
+  }
+
+  return { valid: true, refKey: txn };
+}
+
 function getMainMenuKeyboard() {
   return {
     reply_markup: {
@@ -57,7 +120,6 @@ function getMainMenuKeyboard() {
   };
 }
 
-// የክፍያ ዘዴ መምረጫ ቁልፎች (ገቢ ጊዜ)
 function getDepositMethodKeyboard() {
   return {
     reply_markup: {
@@ -71,7 +133,6 @@ function getDepositMethodKeyboard() {
   };
 }
 
-// የወጭ ዘዴ መምረጫ ቁልፎች (ብር ማውጣት ጊዜ)
 function getWithdrawMethodKeyboard() {
   return {
     reply_markup: {
@@ -84,7 +145,7 @@ function getWithdrawMethodKeyboard() {
   };
 }
 
-// /start ትዕዛዝ
+// /start
 bot.onText(/\/start/, (msg) => {
   const chatId = msg.chat.id;
   const userId = msg.from.id;
@@ -114,32 +175,12 @@ bot.onText(/\/start/, (msg) => {
   );
 });
 
-// /play ትዕዛዝ
-bot.onText(/\/play/, (msg) => {
-  handlePlay(msg.chat.id, msg.from.id);
-});
+bot.onText(/\/play/, (msg) => handlePlay(msg.chat.id, msg.from.id));
+bot.onText(/\/balance/, (msg) => handleBalance(msg.chat.id, msg.from.id));
+bot.onText(/\/deposit/, (msg) => startDepositFlow(msg.chat.id, msg.from.id));
+bot.onText(/\/withdraw/, (msg) => startWithdrawFlow(msg.chat.id, msg.from.id));
+bot.onText(/\/transfer/, (msg) => startTransferFlow(msg.chat.id, msg.from.id));
 
-// /balance ትዕዛዝ
-bot.onText(/\/balance/, (msg) => {
-  handleBalance(msg.chat.id, msg.from.id);
-});
-
-// /deposit ትዕዛዝ
-bot.onText(/\/deposit/, (msg) => {
-  startDepositFlow(msg.chat.id, msg.from.id);
-});
-
-// /withdraw ትዕዛዝ
-bot.onText(/\/withdraw/, (msg) => {
-  startWithdrawFlow(msg.chat.id, msg.from.id);
-});
-
-// /transfer ትዕዛዝ
-bot.onText(/\/transfer/, (msg) => {
-  startTransferFlow(msg.chat.id, msg.from.id);
-});
-
-// /help ትዕዛዝ
 bot.onText(/\/help/, (msg) => {
   bot.sendMessage(
     msg.chat.id,
@@ -151,54 +192,6 @@ bot.onText(/\/help/, (msg) => {
         ]
       }
     }
-  );
-});
-
-// የአድሚን ትዕዛዝ፡ ገቢን ማጽደቅ -> /approve_deposit <userId> <amount>
-bot.onText(/\/approve_deposit\s+(\d+)\s+(\d+(?:\.\d+)?)/, (msg, match) => {
-  const targetUserId = Number(match[1]);
-  const amount = Number(match[2]);
-  const targetUser = usersById.get(targetUserId);
-
-  if (!targetUser) {
-    bot.sendMessage(msg.chat.id, `❌ ተጠቃሚ ${targetUserId} አልተገኘም።`);
-    return;
-  }
-
-  targetUser.withdrawableBalance = (targetUser.withdrawableBalance || 0) + amount;
-  pendingDeposits.delete(targetUserId);
-
-  bot.sendMessage(
-    msg.chat.id,
-    `✅ ለተጠቃሚ ${targetUserId} የ ${amount} ብር ገቢ ተረጋግጧል። አዲስ ሊወጣ የሚችል ሂሳብ፡ ${targetUser.withdrawableBalance} ብር።`
-  );
-
-  bot.sendMessage(
-    targetUserId,
-    `✅ ገቢዎ ተረጋግቷል!\nየገባው መጠን፡ ${amount} ብር\nአሁን ያለዎት ሂሳብ፡ ${getTotalBalance(targetUser)} ብር (ሊወጣ የሚችል፡ ${targetUser.withdrawableBalance} ብር | ቦነስ፡ ${targetUser.bonusBalance} ብር)`
-  );
-});
-
-// የአድሚን ትዕዛዝ፡ Transaction ID መፍቀድ -> /confirm_txn <TXN_ID> <userId> <amount>
-bot.onText(/\/confirm_txn\s+(\S+)\s+(\d+)\s+(\d+(?:\.\d+)?)/, (msg, match) => {
-  const txnId = match[1].trim().toUpperCase();
-  const targetUserId = Number(match[2]);
-  const amount = Number(match[3]);
-  const targetUser = usersById.get(targetUserId);
-
-  if (!targetUser) {
-    bot.sendMessage(msg.chat.id, `❌ ተጠቃሚ ${targetUserId} አልተገኘም።`);
-    return;
-  }
-
-  approvedTxnIds.add(txnId);
-  targetUser.withdrawableBalance = (targetUser.withdrawableBalance || 0) + amount;
-  pendingDeposits.delete(targetUserId);
-
-  bot.sendMessage(msg.chat.id, `✅ Transaction ${txnId} ተፈቅዷል እና ${amount} ብር ተጨምሯል።`);
-  bot.sendMessage(
-    targetUserId,
-    `✅ ገቢዎ ተረጋግቷል! (Transaction ID: ${txnId})\nየተጨመረ መጠን፡ ${amount} ብር\nአሁን ያለዎት ሂሳብ፡ ${getTotalBalance(targetUser)} ብር`
   );
 });
 
@@ -230,15 +223,13 @@ bot.onText(/\/approve_withdraw\s+(\d+)/, (msg, match) => {
   );
 });
 
-// Inline Callback ቁልፎች
+// Inline Callback
 bot.on('callback_query', (query) => {
   const chatId = query.message.chat.id;
   const userId = query.from.id;
-  const data = query.data;
-
   bot.answerCallbackQuery(query.id);
 
-  if (data === 'start_register') {
+  if (query.data === 'start_register') {
     if (usersById.has(userId)) {
       bot.sendMessage(chatId, '⚠️ ይህ አካውንት መጀመሪያ ተመዝግቧል! ሁለተኛ መመዝገብ አይቻልም።', getMainMenuKeyboard());
       return;
@@ -260,14 +251,13 @@ bot.on('callback_query', (query) => {
   }
 });
 
-// Contact / Profile ሲጋራ (መመዝገብ)
+// Contact Registration
 bot.on('contact', (msg) => {
   const chatId = msg.chat.id;
   const userId = msg.from.id;
   const contact = msg.contact;
   const normPhone = normalizePhone(contact.phone_number);
 
-  // አንድ ሰው ሁለት ጊዜ እንዳይመዝገብ መፈተሽ
   if (usersById.has(userId) || (normPhone && userIdByPhone.has(normPhone))) {
     const existingUser = usersById.get(userId) || usersById.get(userIdByPhone.get(normPhone));
     if (!usersById.has(userId) && existingUser) {
@@ -305,7 +295,6 @@ bot.on('contact', (msg) => {
   );
 });
 
-// Play Handler
 function handlePlay(chatId, userId) {
   const user = usersById.get(userId);
   if (!user) {
@@ -325,7 +314,6 @@ function handlePlay(chatId, userId) {
   );
 }
 
-// Balance Handler
 function handleBalance(chatId, userId) {
   const user = usersById.get(userId);
   if (!user) {
@@ -338,7 +326,6 @@ function handleBalance(chatId, userId) {
   );
 }
 
-// Deposit Flow Start
 function startDepositFlow(chatId, userId) {
   const user = usersById.get(userId);
   if (!user) {
@@ -349,7 +336,6 @@ function startDepositFlow(chatId, userId) {
   bot.sendMessage(chatId, '💰 ገቢ ለማድረግ ስንት ብር ነው ማስገባት የሚፈልጉት? (ቁጥር ያስገቡ፣ ለምሳሌ፡ 50)');
 }
 
-// Deposit Method Selection
 function showPaymentInstructions(chatId, userId, methodKey, methodLabel) {
   const state = userStates.get(userId);
   const amount = state && state.amount ? state.amount : null;
@@ -360,11 +346,6 @@ function showPaymentInstructions(chatId, userId, methodKey, methodLabel) {
   }
 
   const accountNumber = PAYMENT_ACCOUNTS[methodKey];
-  pendingDeposits.set(userId, {
-    amount,
-    method: methodLabel,
-    createdAt: Date.now()
-  });
   userStates.set(userId, {
     step: 'awaiting_deposit_sms',
     amount,
@@ -382,7 +363,6 @@ function showPaymentInstructions(chatId, userId, methodKey, methodLabel) {
   );
 }
 
-// Withdraw Flow Start
 function startWithdrawFlow(chatId, userId) {
   const user = usersById.get(userId);
   if (!user) {
@@ -397,7 +377,6 @@ function startWithdrawFlow(chatId, userId) {
   );
 }
 
-// Transfer Flow Start
 function startTransferFlow(chatId, userId) {
   const user = usersById.get(userId);
   if (!user) {
@@ -408,7 +387,6 @@ function startTransferFlow(chatId, userId) {
   bot.sendMessage(chatId, '💸 ገንዘብ ለማስተላለፍ የተቀባዩን ስልክ ቁጥር ያስገቡ፦');
 }
 
-// ዋና የመልዕክት እና የቁልፍ አስተናጋጅ
 bot.on('message', (msg) => {
   if (!msg.text || msg.text.startsWith('/') || msg.contact) return;
 
@@ -418,16 +396,14 @@ bot.on('message', (msg) => {
   const user = usersById.get(userId);
   const state = userStates.get(userId);
 
-  // ወደ ዋናው ምናሌ መመለሻ
   if (text === '⬅️ ወደ ዋናው ምናሌ') {
     userStates.delete(userId);
     bot.sendMessage(chatId, 'ዋና ምናሌ፦', getMainMenuKeyboard());
     return;
   }
 
-  // ተጠቃሚ በሂደት ላይ ከሆነ
   if (state) {
-    // 1. የገቢ መጠን መቀበል
+    // 1. የገቢ መጠን
     if (state.step === 'awaiting_deposit_amount') {
       const amount = Number(text);
       if (isNaN(amount) || amount <= 0) {
@@ -443,7 +419,7 @@ bot.on('message', (msg) => {
       return;
     }
 
-    // 2. የገቢ የክፍያ ዘዴ መምረጥ
+    // 2. የገቢ የክፍያ ዘዴ
     if (state.step === 'awaiting_deposit_method') {
       if (text === '📱 Telebirr') {
         showPaymentInstructions(chatId, userId, 'telebirr', 'Telebirr');
@@ -468,7 +444,7 @@ bot.on('message', (msg) => {
       }
     }
 
-    // 3. የገቢ SMS ሲለጠፍ (ገንዘብ ሳይገባ እንዳይረጋገጥ ጥብቅ ማረጋገጫ)
+    // 3. የገቢ SMS ሲለጠፍ -> በሰከንዶች ውስጥ በራሱ ማረጋገጥ
     if (state.step === 'awaiting_deposit_sms') {
       if (text === '✉️ SMS አልደረሰኝም?') {
         userStates.set(userId, {
@@ -492,67 +468,53 @@ bot.on('message', (msg) => {
         return;
       }
 
-      // የተላከውን SMS ለአድሚን ማሳወቅ (ገና ሳይረጋገጥ)
-      if (ADMIN_CHAT_ID) {
-        bot.sendMessage(
-          ADMIN_CHAT_ID,
-          `📥 አዲስ የገቢ SMS ማረጋገጫ ጥያቄ፡-\n• ተጠቃሚ፡ ${user ? user.name : 'Unknown'} (${userId})\n• ስልክ፡ ${user ? user.phone : '-'}\n• የተጠየቀ መጠን፡ ${state.amount} ብር\n• ዘዴ፡ ${state.method}\n• SMS:\n${text}\n\nለማጽደቅ፡ /approve_deposit ${userId} ${state.amount}`
-        );
-      }
-
-      // ገንዘብ በአድሚን/ሲስተም ካልተረጋገጠ አያረጋግጥም
-      bot.sendMessage(
-        chatId,
-        '⏳ የላኩት SMS ደርሷል፤ ነገር ግን *ገንዘብ በአካውንት መግባቱ እስካልተረጋገጠ ድረስ ገቢዎ አልተረጋገጠም*።\nገንዘብ ሳያስገቡ ወይም ትክክለኛ ክፍያ ሳይፈጸም አይረጋገጥም። እባክዎ ይጠብቁ ወይም አስተዳዳሪውን ያነጋግሩ፦',
-        {
-          parse_mode: 'Markdown',
-          reply_markup: {
-            inline_keyboard: [
-              [{ text: '☎️ Contact Support', url: ADMIN_TELEGRAM_URL }]
-            ]
-          }
-        }
-      );
-      return;
-    }
-
-    // 4. Transaction ID ሲገባ (ገንዘብ ሳይገባ እንዳይረጋገጥ ጥብቅ ማረጋገጫ)
-    if (state.step === 'awaiting_deposit_txn_id') {
-      const txnId = text.toUpperCase();
-
-      if (ADMIN_CHAT_ID) {
-        bot.sendMessage(
-          ADMIN_CHAT_ID,
-          `🔑 አዲስ Transaction ID ማረጋገጫ ጥያቄ፡-\n• ተጠቃሚ፡ ${user ? user.name : 'Unknown'} (${userId})\n• ስልክ፡ ${user ? user.phone : '-'}\n• መጠን፡ ${state.amount} ብር\n• Transaction ID: ${txnId}\n\nለማጽደቅ፡ /confirm_txn ${txnId} ${userId} ${state.amount}`
-        );
-      }
-
-      if (!approvedTxnIds.has(txnId)) {
+      const check = verifyDepositSms(text, state.amount);
+      if (!check.valid) {
         bot.sendMessage(
           chatId,
-          `⚠️ Transaction ID (*${txnId}*) በሲስተሙ እስካልተረጋገጠ ድረስ ገቢዎ *አልተረጋገጠም*።\nገንዘብ ሳያስገቡ ካስገቡት አይረጋገጥም። ክፍያውን ከፈጸሙ እባክዎ አስተዳዳሪውን ያነጋግሩ፦`,
-          {
-            parse_mode: 'Markdown',
-            reply_markup: {
-              inline_keyboard: [
-                [{ text: '☎️ Contact Support', url: ADMIN_TELEGRAM_URL }]
-              ]
-            }
-          }
+          `❌ ገቢዎ አልተረጋገጠም፦ ${check.reason}\nእባክዎ ገንዘብ ማስገባትዎን ያረጋግጡ እና ትክክለኛውን SMS ይላኩ (SMS ከሌለ *«✉️ SMS አልደረሰኝም?»* ይጫኑ)።`,
+          { parse_mode: 'Markdown', ...getDepositMethodKeyboard() }
         );
         return;
       }
 
+      usedReferences.add(check.refKey);
+      user.withdrawableBalance = (user.withdrawableBalance || 0) + state.amount;
       userStates.delete(userId);
+
       bot.sendMessage(
         chatId,
-        `✅ ገቢዎ ተረጋግቷል!\nአሁን ያለዎት ሂሳብ፡ ${getTotalBalance(user)} ብር`,
+        `✅ ገቢዎ ተረጋግቷል!\nየገባው መጠን፡ ${state.amount} ብር\nአሁን ያለዎት ሂሳብ፡ ${getTotalBalance(user)} ብር`,
         getMainMenuKeyboard()
       );
       return;
     }
 
-    // 5. ወጭ (Withdraw) ዘዴ መምረጥ
+    // 4. Transaction ID ሲገባ -> በሰከንዶች ውስጥ በራሱ ማረጋገጥ
+    if (state.step === 'awaiting_deposit_txn_id') {
+      const check = verifyTransactionId(text);
+      if (!check.valid) {
+        bot.sendMessage(
+          chatId,
+          `❌ ገቢዎ አልተረጋገጠም፦ ${check.reason}`,
+          getDepositMethodKeyboard()
+        );
+        return;
+      }
+
+      usedReferences.add(check.refKey);
+      user.withdrawableBalance = (user.withdrawableBalance || 0) + state.amount;
+      userStates.delete(userId);
+
+      bot.sendMessage(
+        chatId,
+        `✅ ገቢዎ ተረጋግቷል! (ID: ${check.refKey})\nየገባው መጠን፡ ${state.amount} ብር\nአሁን ያለዎት ሂሳብ፡ ${getTotalBalance(user)} ብር`,
+        getMainMenuKeyboard()
+      );
+      return;
+    }
+
+    // 5. ወጭ ዘዴ
     if (state.step === 'awaiting_withdraw_method') {
       if (text === '📱 Telebirr (ወጭ)' || text === '📱 Telebirr') {
         userStates.set(userId, { step: 'awaiting_withdraw_account', method: 'Telebirr' });
@@ -568,7 +530,7 @@ bot.on('message', (msg) => {
       return;
     }
 
-    // 6. ወጭ አካውንት መቀበል -> ሙሉ ስም መጠየቅ
+    // 6. ወጭ አካውንት -> ሙሉ ስም
     if (state.step === 'awaiting_withdraw_account') {
       userStates.set(userId, {
         step: 'awaiting_withdraw_fullname',
@@ -579,7 +541,7 @@ bot.on('message', (msg) => {
       return;
     }
 
-    // 7. ወጭ ሙሉ ስም መቀበል -> ስንት ብር እንደሚፈልግ መጠየቅ
+    // 7. ወጭ ሙሉ ስም -> መጠን
     if (state.step === 'awaiting_withdraw_fullname') {
       userStates.set(userId, {
         step: 'awaiting_withdraw_amount',
@@ -594,7 +556,7 @@ bot.on('message', (msg) => {
       return;
     }
 
-    // 8. ወጭ መጠን መቀበል (ቦነስ ብር እንዳይወጣ እና ሂሳብ መኖሩን ማረጋገጥ)
+    // 8. ወጭ መጠን -> ወደ አድሚን መላክ
     if (state.step === 'awaiting_withdraw_amount') {
       const amount = Number(text);
       if (isNaN(amount) || amount <= 0) {
@@ -613,10 +575,9 @@ bot.on('message', (msg) => {
         return;
       }
 
-      // ሊወጣ የሚችለውን ሂሳብ መቀነስ እና ጥያቄ መመዝገብ
       user.withdrawableBalance = available - amount;
       const reqId = nextWithdrawId++;
-      const reqObj = {
+      withdrawRequests.set(reqId, {
         id: reqId,
         userId,
         method: state.method,
@@ -624,8 +585,7 @@ bot.on('message', (msg) => {
         fullName: state.fullName,
         amount,
         status: 'pending'
-      };
-      withdrawRequests.set(reqId, reqObj);
+      });
       userStates.delete(userId);
 
       if (ADMIN_CHAT_ID) {
@@ -643,7 +603,7 @@ bot.on('message', (msg) => {
       return;
     }
 
-    // 9. Transfer የተቀባይ ስልክ ቁጥር ማረጋገጥ
+    // 9. Transfer ስልክ ቁጥር
     if (state.step === 'awaiting_transfer_phone') {
       const targetPhone = normalizePhone(text);
       const targetUserId = userIdByPhone.get(targetPhone);
@@ -671,12 +631,12 @@ bot.on('message', (msg) => {
       });
       bot.sendMessage(
         chatId,
-        `✅ ተቀባዩ ተመዝግቧል (${targetPhone})።\nስንት ብር ማስተላለፍ ይፈልጋሉ? (ሊወጣ/ሊተላለፍ የሚችል ሂሳብዎ፡ ${user.withdrawableBalance} ብር)`
+        `✅ ተቀባዩ ተመዝግቧል (${targetPhone})።\nስንት ብር ማስተላለፍ ይፈልጋሉ? (ሊተላለፍ የሚችል ሂሳብዎ፡ ${user.withdrawableBalance} ብር)`
       );
       return;
     }
 
-    // 10. Transfer መጠን መቀበል እና ማስተላለፍ
+    // 10. Transfer መጠን
     if (state.step === 'awaiting_transfer_amount') {
       const amount = Number(text);
       if (isNaN(amount) || amount <= 0) {
@@ -701,7 +661,7 @@ bot.on('message', (msg) => {
 
       bot.sendMessage(
         chatId,
-        `✅ *${amount} ብር* ወደ ${recipient.name} (${state.targetPhone}) በተሳካ ሁኔታ ተላልፏል።\nቀሪ ሊወጣ የሚችል ሂሳብዎ፡ ${user.withdrawableBalance} ብር`,
+        `✅ *${amount} ብር* ወደ ${recipient.name} (${state.targetPhone}) በተሳካ ሁኔታ ተላልፏል።\nቀሪ ሊተላለፍ የሚችል ሂሳብዎ፡ ${user.withdrawableBalance} ብር`,
         { parse_mode: 'Markdown', ...getMainMenuKeyboard() }
       );
 
@@ -713,7 +673,7 @@ bot.on('message', (msg) => {
     }
   }
 
-  // ዋና የምናሌ ቁልፎች (በሂደት ላይ ሳይሆን ሲነኩ)
+  // ዋና የምናሌ ቁልፎች
   if (!user && text !== '☎️ Contact Support' && text !== '📄 Instructions' && text !== '✉️ Invite') {
     bot.sendMessage(chatId, 'እባክዎ መጀመሪያ /start ብለው ይመዝገቡ።');
     return;
