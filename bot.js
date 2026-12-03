@@ -1,7 +1,7 @@
 const TelegramBot = require('node-telegram-bot-api');
 
 const TOKEN = process.env.BOT_TOKEN || 'YOUR_BOT_TOKEN_HERE';
-const GAME_URL = 'https://abrahamyasha2-maker.github.io/';
+const GAME_URL = https://abrahamyasha2-maker.github.io/Sodo-Bingo-/
 
 const bot = new TelegramBot(TOKEN, { polling: true });
 
