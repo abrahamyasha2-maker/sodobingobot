@@ -1,11 +1,20 @@
+const http = require('http');
 const TelegramBot = require('node-telegram-bot-api');
 
 const token = process.env.BOT_TOKEN;
 const bot = new TelegramBot(token, { polling: true });
 
-// የጨዋታህ GitHub Pages ሊንክ
-const GAME_URL = 'https://abrahamyasha2-maker.github.io/Sodo-Bingo-/';
+// Render Web Service port እንዲያገኝ HTTP server መክፈት
+const PORT = process.env.PORT || 3000;
+http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('Sodo Bingo Bot is running');
+}).listen(PORT, () => {
+  console.log(`HTTP server listening on port ${PORT}`);
+});
 
+// የጨዋታህ ትክክለኛ GitHub Pages ሊንክ
+const GAME_URL = 'https://abrahamyasha2-maker.github.io/Sodo-Bingo-/';
 
 // የአስተዳዳሪው የቴሌግራም ሊንክ እና Chat ID (ለወጭ ጥያቄ ብቻ)
 const ADMIN_TELEGRAM_URL = 'https://t.me/sodobingosupport';
@@ -430,7 +439,6 @@ bot.on('message', (msg) => {
   }
 
   if (state) {
-    // 1. የገቢ መጠን
     if (state.step === 'awaiting_deposit_amount') {
       const amount = Number(text);
       if (isNaN(amount) || amount <= 0) {
@@ -446,7 +454,6 @@ bot.on('message', (msg) => {
       return;
     }
 
-    // 2. የገቢ የክፍያ ዘዴ
     if (state.step === 'awaiting_deposit_method') {
       if (text === '📱 Telebirr') {
         showPaymentInstructions(chatId, userId, 'telebirr', 'Telebirr');
@@ -471,7 +478,6 @@ bot.on('message', (msg) => {
       }
     }
 
-    // 3. የገቢ SMS ሲለጠፍ -> በሰከንዶች ውስጥ በራሱ ማረጋገጥ
     if (state.step === 'awaiting_deposit_sms') {
       if (text === '✉️ SMS አልደረሰኝም?') {
         userStates.set(userId, {
@@ -517,7 +523,6 @@ bot.on('message', (msg) => {
       return;
     }
 
-    // 4. Transaction ID ሲገባ -> በሰከንዶች ውስጥ በራሱ ማረጋገጥ
     if (state.step === 'awaiting_deposit_txn_id') {
       const check = verifyTransactionId(text);
       if (!check.valid) {
@@ -541,7 +546,6 @@ bot.on('message', (msg) => {
       return;
     }
 
-    // 5. ወጭ ዘዴ
     if (state.step === 'awaiting_withdraw_method') {
       if (text === '📱 Telebirr (ወጭ)' || text === '📱 Telebirr') {
         userStates.set(userId, { step: 'awaiting_withdraw_account', method: 'Telebirr' });
@@ -565,7 +569,6 @@ bot.on('message', (msg) => {
       return;
     }
 
-    // 6. ወጭ አካውንት -> ሙሉ ስም
     if (state.step === 'awaiting_withdraw_account') {
       userStates.set(userId, {
         step: 'awaiting_withdraw_fullname',
@@ -576,7 +579,6 @@ bot.on('message', (msg) => {
       return;
     }
 
-    // 7. ወጭ ሙሉ ስም -> ስንት ብር እንደሚፈልግ መጠየቅ
     if (state.step === 'awaiting_withdraw_fullname') {
       userStates.set(userId, {
         step: 'awaiting_withdraw_amount',
@@ -591,7 +593,6 @@ bot.on('message', (msg) => {
       return;
     }
 
-    // 8. ወጭ መጠን -> ሂሳብ ከሌለ "❌ በቂ ሂሳብ የለም"፣ ከ100 በታች ከሆነ "❌ ከ100 ብር ያነስ ማውጣት አይቻልም"
     if (state.step === 'awaiting_withdraw_amount') {
       const amount = Number(text);
       if (isNaN(amount) || amount <= 0) {
@@ -642,7 +643,6 @@ bot.on('message', (msg) => {
       return;
     }
 
-    // 9. Transfer ስልክ ቁጥር
     if (state.step === 'awaiting_transfer_phone') {
       const targetPhone = normalizePhone(text);
       const targetUserId = userIdByPhone.get(targetPhone);
@@ -675,7 +675,6 @@ bot.on('message', (msg) => {
       return;
     }
 
-    // 10. Transfer መጠን
     if (state.step === 'awaiting_transfer_amount') {
       const amount = Number(text);
       if (isNaN(amount) || amount <= 0) {
@@ -712,7 +711,6 @@ bot.on('message', (msg) => {
     }
   }
 
-  // ዋና የምናሌ ቁልፎች
   if (!user && text !== '☎️ Contact Support' && text !== '📄 Instructions' && text !== '✉️ Invite') {
     bot.sendMessage(chatId, 'እባክዎ መጀመሪያ /start ብለው ይመዝገቡ።');
     return;
