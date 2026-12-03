@@ -6,6 +6,9 @@ const bot = new TelegramBot(token, { polling: true });
 // የጨዋታህን ትክክለኛ GitHub Pages ሊንክ እዚህ አስገባ
 const GAME_URL = 'https://abrahamyasha2-maker.github.io/';
 
+// የአስተዳዳሪው የቴሌግራም ሊንክ
+const ADMIN_TELEGRAM_URL = 'https://t.me/sodobingosupport';
+
 // የተመዘገቡ ተጫዋቾችን በማስታወሻ ለማስቀመጥ
 const registeredUsers = new Map();
 
@@ -45,6 +48,80 @@ bot.onText(/\/start/, (msg) => {
       reply_markup: {
         inline_keyboard: [
           [{ text: '📝 Register', callback_data: 'start_register' }]
+        ]
+      }
+    }
+  );
+});
+
+// /balance ትዕዛዝ
+bot.onText(/\/balance/, (msg) => {
+  const chatId = msg.chat.id;
+  const user = registeredUsers.get(msg.from.id);
+  const bal = user ? user.balance : 0;
+  bot.sendMessage(chatId, `💰 የአሁኑ ሂሳብዎ፡ ${bal} ብር ነው።`);
+});
+
+// /deposit ትዕዛዝ
+bot.onText(/\/deposit/, (msg) => {
+  const chatId = msg.chat.id;
+  bot.sendMessage(
+    chatId,
+    '💳 ገንዘብ ለማስገባት (Deposit) እባክዎ የክፍያ መመሪያውን ይከተሉ ወይም አስተዳዳሪውን ያነጋግሩ፦',
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: '💬 አስተዳዳሪውን ያነጋግሩ', url: ADMIN_TELEGRAM_URL }]
+        ]
+      }
+    }
+  );
+});
+
+// /withdraw ትዕዛዝ
+bot.onText(/\/withdraw/, (msg) => {
+  const chatId = msg.chat.id;
+  const user = registeredUsers.get(msg.from.id);
+  const bal = user ? user.balance : 0;
+  bot.sendMessage(
+    chatId,
+    `🏧 ገንዘብ ለማውጣት (Withdraw) የአሁኑ ቀሪ ሂሳብዎ፡ ${bal} ብር ነው። እባክዎ አስተዳዳሪውን ያነጋግሩ፦`,
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: '💬 አስተዳዳሪውን ያነጋግሩ', url: ADMIN_TELEGRAM_URL }]
+        ]
+      }
+    }
+  );
+});
+
+// /transfer ትዕዛዝ
+bot.onText(/\/transfer/, (msg) => {
+  const chatId = msg.chat.id;
+  bot.sendMessage(
+    chatId,
+    '🔄 ገንዘብ ለማስተላለፍ (Transfer) እባክዎ አስተዳዳሪውን ያነጋግሩ፦',
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: '💬 አስተዳዳሪውን ያነጋግሩ', url: ADMIN_TELEGRAM_URL }]
+        ]
+      }
+    }
+  );
+});
+
+// /help ትዕዛዝ
+bot.onText(/\/help/, (msg) => {
+  const chatId = msg.chat.id;
+  bot.sendMessage(
+    chatId,
+    'ℹ️ የሚገኙ ትዕዛዞች፡-\n/start - ቦቱን መጀመር / መመዝገብ\n/balance - ሂሳብ ማየት\n/deposit - ገንዘብ ማስገባት\n/withdraw - ገንዘብ ማውጣት\n/transfer - ገንዘብ ማስተላለፍ\n/help - እገዛ',
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: '💬 አስተዳዳሪውን ያነጋግሩ', url: ADMIN_TELEGRAM_URL }]
         ]
       }
     }
@@ -95,21 +172,13 @@ bot.on('contact', (msg) => {
   bot.sendMessage(
     chatId,
     `✅ በተሳካ ሁኔታ ተመዝግበዋል!\nእንኳን ደስ አሎት! ${user.balance} ብር bonus አግኝተዋል።`,
-    {
-      reply_markup: {
-        keyboard: [
-          [{ text: '▶️ Play' }, { text: '💰 Balance' }],
-          [{ text: '📜 Rules' }, { text: '📞 Support' }]
-        ],
-        resize_keyboard: true
-      }
-    }
+    getMainKeyboard()
   );
 });
 
 // የታች ቁልፎች ምላሽ
 bot.on('message', (msg) => {
-  if (!msg.text || msg.text.startsWith('/start') || msg.contact) return;
+  if (!msg.text || msg.text.startsWith('/') || msg.contact) return;
 
   const chatId = msg.chat.id;
   const userId = msg.from.id;
@@ -142,6 +211,16 @@ bot.on('message', (msg) => {
       '📜 የጨዋታ ህጎች፡-\n1. ቁጥሮች ሲጠሩ ካርድዎ ላይ ምልክት ያድርጉ።\n2. ቢንጎ ሲሟላ «ቢንጎ» የሚለውን ይጫኑ።'
     );
   } else if (text === '📞 Support') {
-    bot.sendMessage(chatId, '📞 ለእገዛ እባክዎ አስተዳዳሪውን ያነጋግሩ።');
+    bot.sendMessage(
+      chatId,
+      '📞 ለእገዛ እባክዎ አስተዳዳሪውን ያነጋግሩ፦',
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: '💬 አስተዳዳሪውን ያነጋግሩ', url: ADMIN_TELEGRAM_URL }]
+          ]
+        }
+      }
+    );
   }
 });
