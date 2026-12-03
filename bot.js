@@ -4,7 +4,8 @@ const token = process.env.BOT_TOKEN;
 const bot = new TelegramBot(token, { polling: true });
 
 // የጨዋታህ GitHub Pages ሊንክ
-const GAME_URL = 'https://abrahamyasha2-maker.github.io/';
+const GAME_URL = 'https://abrahamyasha2-maker.github.io/Sodo-Bingo-/';
+
 
 // የአስተዳዳሪው የቴሌግራም ሊንክ እና Chat ID (ለወጭ ጥያቄ ብቻ)
 const ADMIN_TELEGRAM_URL = 'https://t.me/sodobingosupport';
