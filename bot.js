@@ -1,16 +1,44 @@
 const http = require('http');
 const TelegramBot = require('node-telegram-bot-api');
 
+// ያልተያዙ ስህተቶች ቦቱን እንዳያጠፉ መከላከያ
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught Exception:', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled Rejection:', reason);
+});
+
 const token = process.env.BOT_TOKEN;
-const bot = new TelegramBot(token, { polling: true });
+if (!token) {
+  console.error('BOT_TOKEN is missing!');
+}
+
+const bot = new TelegramBot(token, {
+  polling: {
+    interval: 1000,
+    params: { timeout: 10 }
+  }
+});
+
+bot.on('polling_error', (err) => {
+  console.error('Polling error:', err.code || err.message);
+});
 
 // Render Web Service port እንዲያገኝ HTTP server መክፈት
 const PORT = process.env.PORT || 3000;
-http.createServer((req, res) => {
+const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Sodo Bingo Bot is running');
-}).listen(PORT, () => {
-  console.log(`HTTP server listening on port ${PORT}`);
+});
+
+server.on('error', (err) => {
+  console.error('HTTP Server error:', err);
+});
+
+server.listen(PORT, () => {
+  console.log(`Server running on port ${PORT}`);
 });
 
 // የጨዋታህ ትክክለኛ GitHub Pages ሊንክ
